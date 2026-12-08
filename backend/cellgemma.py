@@ -43,7 +43,7 @@ import numpy as np
 log = logging.getLogger("phoenixrx.cellgemma")
 
 MODEL_ID = os.environ.get("CELLGEMMA_MODEL_ID", "google/cellgemma-e4b")
-DEFAULT_DATASET = os.environ.get("CELLGEMMA_DATASET", "l1000")
+DEFAULT_DATASET = os.environ.get("CELLGEMMA_DATASET", "tahoe")
 TOP_K_SOURCE = 1000
 
 PREAMBLE = (

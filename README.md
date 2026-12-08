@@ -209,7 +209,7 @@ Download it as JSON or print to PDF from the dossier header.
 | `ANTHROPIC_API_KEY` | — | required for the evidence agent |
 | `PHOENIXRX_CLAUDE_MODEL` | `claude-opus-5-5` | agent model |
 | `CELLGEMMA_MODEL_ID` | `google/cellgemma-e4b` | |
-| `CELLGEMMA_DATASET` | `l1000` | also `tahoe`, `sciplex`, `norman`, `vcc`, … |
+| `CELLGEMMA_DATASET` | `tahoe` | the sample control file ships `tahoe` (drugs) and `k562` (CRISPR) only |
 | `CELLGEMMA_4BIT` | `0` | set `1` on a T4 |
 | `PHOENIXRX_CACHE` | `./cache` | record/replay directory |
 | `PHOENIXRX_GMT` | — | point at an MSigDB/Reactome `.gmt` to replace the built-in gene sets |

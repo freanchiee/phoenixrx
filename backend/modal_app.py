@@ -58,7 +58,7 @@ image = (
             "HF_HOME": HF_CACHE,
             "HF_HUB_ENABLE_HF_TRANSFER": "1",
             "CELLGEMMA_MODEL_ID": MODEL_ID,
-            "CELLGEMMA_DATASET": os.environ.get("CELLGEMMA_DATASET", "l1000"),
+            "CELLGEMMA_DATASET": os.environ.get("CELLGEMMA_DATASET", "tahoe"),
             "CELLGEMMA_4BIT": "0",  # an L4 holds bf16; no quantisation needed
             "PHOENIXRX_CACHE": RUN_CACHE,
             "PHOENIXRX_CLAUDE_MODEL": os.environ.get("PHOENIXRX_CLAUDE_MODEL", "claude-opus-5-5"),
