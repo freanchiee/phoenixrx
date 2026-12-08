@@ -131,6 +131,54 @@ def _build_decoder_module(state: dict, max_exp_arg: float = 88.0):
     return module, expected
 
 
+def _resolve_mean_delta(payload: Any, genes: list[str]) -> np.ndarray:
+    """
+    Turn mean_delta_global.json into a vector aligned to `genes`.
+
+    The released files are not all the same shape: some are a plain list in
+    gene order, some wrap one in a key, and some map gene symbol -> value. Any
+    gene the file does not mention gets 0.0, which is the right default: no
+    mean shift known for that gene.
+    """
+    if isinstance(payload, list):
+        vec = np.asarray(payload, dtype=np.float32)
+        if vec.shape[0] != len(genes):
+            raise ValueError(
+                f"mean_delta_global has {vec.shape[0]} values but the dataset has "
+                f"{len(genes)} genes"
+            )
+        return vec
+
+    if not isinstance(payload, dict):
+        raise TypeError(f"mean_delta_global.json is a {type(payload).__name__}")
+
+    for key in ("mean_delta_global", "mean_delta", "delta", "values", "mean", "data"):
+        if key in payload:
+            return _resolve_mean_delta(payload[key], genes)
+
+    # gene symbol -> value
+    numeric = {k.upper(): v for k, v in payload.items() if isinstance(v, (int, float))}
+    if numeric:
+        vec = np.zeros(len(genes), dtype=np.float32)
+        hits = 0
+        for i, g in enumerate(genes):
+            if g in numeric:
+                vec[i] = float(numeric[g])
+                hits += 1
+        log.info("mean_delta_global: matched %d/%d genes by symbol", hits, len(genes))
+        if hits == 0:
+            raise KeyError(
+                "mean_delta_global.json looks like a gene->value map but none of its "
+                f"keys matched the dataset genes. Sample keys: {sorted(numeric)[:8]}"
+            )
+        return vec
+
+    raise KeyError(
+        "Could not read mean_delta_global.json. Top-level keys: "
+        f"{sorted(payload)[:12]}"
+    )
+
+
 @dataclass
 class DecoderBundle:
     module: Any
@@ -289,12 +337,12 @@ class CellGemmaEngine:
 
         controls = self.controls_for(name)
         genes = [g.upper() for g in controls["genes"]]
-        mean_vec = mdg["mean_delta_global"] if isinstance(mdg, dict) else mdg
+        mean_vec = _resolve_mean_delta(mdg, genes)
         bundle = DecoderBundle(
             module=module,
             genes=genes,
             gene_index={g: i for i, g in enumerate(genes)},
-            mean_delta_global=np.asarray(mean_vec, dtype=np.float32),
+            mean_delta_global=mean_vec,
             input_dim=input_dim,
         )
         self.decoders[name] = bundle

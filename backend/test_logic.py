@@ -178,6 +178,30 @@ def test_controls_lookup_survives_key_spelling():
         raise AssertionError("expected a KeyError naming the available datasets")
 
 
+def test_mean_delta_is_read_whatever_shape_the_file_has():
+    """mean_delta_global.json ships in several shapes; all must align to genes."""
+    from cellgemma import _resolve_mean_delta
+
+    genes = ["ROCK1", "RHOA", "MYL9"]
+
+    assert list(_resolve_mean_delta([1.0, 2.0, 3.0], genes)) == [1.0, 2.0, 3.0]
+    assert list(_resolve_mean_delta({"mean_delta_global": [1.0, 2.0, 3.0]}, genes)) == [1.0, 2.0, 3.0]
+    assert list(_resolve_mean_delta({"values": [1.0, 2.0, 3.0]}, genes)) == [1.0, 2.0, 3.0]
+
+    # gene -> value, with one gene absent and one gene we do not carry
+    vec = _resolve_mean_delta({"rock1": 0.5, "MYL9": -0.25, "NOTOURS": 9.0}, genes)
+    assert list(vec) == [0.5, 0.0, -0.25], list(vec)
+
+    for bad, why in [([1.0, 2.0], "wrong length"), ({"ZZZ1": 1.0}, "no overlap")]:
+        try:
+            _resolve_mean_delta(bad, genes)
+        except (ValueError, KeyError):
+            pass
+        else:
+            raise AssertionError(f"expected a failure for {why}")
+    print("  mean_delta: list, wrapped, and gene-keyed forms all align")
+
+
 def test_citation_gate_strips_identifiers_no_tool_ever_returned():
     tool_payload = {
         "results": [{"pmid": "31234567", "doi": "10.1016/j.cell.2020.01.001"}],
