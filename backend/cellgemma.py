@@ -217,10 +217,57 @@ class CellGemmaEngine:
         with open(path) as fh:
             return json.load(fh)
 
-    def _load_controls(self) -> dict[str, Any]:
+    def _load_controls(self) -> Any:
         if self.controls is None:
             self.controls = self._hf_json("controls_sample.json")
+            if isinstance(self.controls, dict):
+                log.info("controls_sample.json top-level keys: %s", sorted(self.controls)[:30])
         return self.controls
+
+    def controls_for(self, name: str) -> dict[str, Any]:
+        """
+        Find a dataset's control cells.
+
+        The released controls_sample.json is keyed by dataset, but the exact
+        spelling varies ("l1000", "L1000", "lincs_l1000", sometimes nested under
+        a wrapper). Resolve it tolerantly, and when nothing matches say what the
+        file actually contains rather than raising a bare KeyError.
+        """
+        data = self._load_controls()
+        if not isinstance(data, dict):
+            raise TypeError(f"controls_sample.json is a {type(data).__name__}, expected an object")
+
+        def looks_like_entry(v: Any) -> bool:
+            return isinstance(v, dict) and "genes" in v and ("cells" in v or "expression" in v)
+
+        if looks_like_entry(data):
+            return data                                    # single-dataset file
+
+        want = name.strip().lower().replace("-", "_")
+        by_lower = {str(k).strip().lower().replace("-", "_"): v for k, v in data.items()}
+        if want in by_lower and looks_like_entry(by_lower[want]):
+            return by_lower[want]
+
+        # one level down, e.g. {"datasets": {...}} or {"controls": {...}}
+        for key, value in data.items():
+            if isinstance(value, dict) and not looks_like_entry(value):
+                nested = {str(k).strip().lower().replace("-", "_"): v for k, v in value.items()}
+                if want in nested and looks_like_entry(nested[want]):
+                    log.info("resolved dataset %r under %r", name, key)
+                    return nested[want]
+
+        # substring match, e.g. "l1000" inside "lincs_l1000"
+        for key, value in by_lower.items():
+            if looks_like_entry(value) and (want in key or key in want):
+                log.info("resolved dataset %r as %r", name, key)
+                return value
+
+        available = sorted(data)[:40]
+        raise KeyError(
+            f"No control cells for dataset {name!r} in controls_sample.json. "
+            f"Top-level keys present: {available}. "
+            f"Set CELLGEMMA_DATASET to one of those, or pass dataset=... ."
+        )
 
     def decoder(self, dataset: str | None = None) -> DecoderBundle:
         name = dataset or self.dataset
@@ -240,7 +287,7 @@ class CellGemmaEngine:
         if torch.cuda.is_available():
             module = module.cuda()
 
-        controls = self._load_controls()[name]
+        controls = self.controls_for(name)
         genes = [g.upper() for g in controls["genes"]]
         mean_vec = mdg["mean_delta_global"] if isinstance(mdg, dict) else mdg
         bundle = DecoderBundle(
@@ -255,9 +302,14 @@ class CellGemmaEngine:
 
     def control_cell(self, dataset: str | None = None, cell_index: int = 0) -> np.ndarray:
         name = dataset or self.dataset
-        cells = self._load_controls()[name]["cells"]
+        controls = self.controls_for(name)
+        cells = controls.get("cells")
+        if cells is None:                       # single cell stored inline
+            return np.asarray(controls["expression"], dtype=np.float32)
         cell = cells[cell_index % len(cells)]
-        return np.asarray(cell["expression"], dtype=np.float32)
+        if isinstance(cell, dict):
+            cell = cell.get("expression", cell)
+        return np.asarray(cell, dtype=np.float32)
 
     # ---------------- prompt ---------------- #
     @staticmethod

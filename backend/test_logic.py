@@ -149,6 +149,35 @@ def test_decoder_features_are_built_without_a_gpu():
     print(f"  reconstruct: 3 genes moved, {len(untouched)} untouched")
 
 
+def test_controls_lookup_survives_key_spelling():
+    """controls_sample.json's dataset keys vary; the lookup must not be brittle."""
+    from cellgemma import CellGemmaEngine
+
+    entry = {"genes": ["ROCK1", "RHOA"], "cells": [{"expression": [1.0, 2.0]}]}
+
+    for shape, label in [
+        ({"l1000": entry}, "exact"),
+        ({"L1000": entry}, "case"),
+        ({"lincs_l1000": entry}, "substring"),
+        ({"datasets": {"l1000": entry}}, "nested"),
+        (entry, "single-dataset file"),
+    ]:
+        eng = CellGemmaEngine()
+        eng.controls = shape
+        assert eng.controls_for("l1000")["genes"] == ["ROCK1", "RHOA"], label
+        assert list(eng.control_cell("l1000")) == [1.0, 2.0], label
+
+    eng = CellGemmaEngine()
+    eng.controls = {"tahoe": entry, "sciplex": entry}
+    try:
+        eng.controls_for("l1000")
+    except KeyError as exc:
+        assert "tahoe" in str(exc) and "sciplex" in str(exc), exc
+        print("  missing dataset error names the available keys")
+    else:
+        raise AssertionError("expected a KeyError naming the available datasets")
+
+
 def test_citation_gate_strips_identifiers_no_tool_ever_returned():
     tool_payload = {
         "results": [{"pmid": "31234567", "doi": "10.1016/j.cell.2020.01.001"}],
