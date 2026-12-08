@@ -96,6 +96,10 @@ class PipelineRequest(ScreenRequest):
 # --------------------------------------------------------------------------- #
 # Benchmark presets
 # --------------------------------------------------------------------------- #
+# Every preset runs in A549: the control cells shipped with cellgemma-e4b cover
+# A549 (tahoe, small molecules) and K562 (CRISPR) only. The disease target still
+# drives the evidence arm and the reversal score; the cellular arm is a lung
+# epithelial line whatever the indication, and the API says so on every response.
 PRESETS: list[dict[str, Any]] = [
     {
         "id": "ripasudil-ipf",
@@ -128,7 +132,7 @@ PRESETS: list[dict[str, Any]] = [
         "compound_name": "Lenalidomide",
         "smiles_or_id": "CHEMBL848",
         "target_disease": "multiple myeloma",
-        "cell_context": "MM1S",
+        "cell_context": "A549",
         "concentration": "1.0 uM",
     },
     {
@@ -142,7 +146,7 @@ PRESETS: list[dict[str, Any]] = [
         "compound_name": "Thalidomide",
         "smiles_or_id": "CHEMBL468",
         "target_disease": "multiple myeloma",
-        "cell_context": "MM1S",
+        "cell_context": "A549",
         "concentration": "10.0 uM",
     },
     {
@@ -157,7 +161,7 @@ PRESETS: list[dict[str, Any]] = [
         "compound_name": "Tandutinib",
         "smiles_or_id": "CHEMBL103667",
         "target_disease": "glioblastoma",
-        "cell_context": "U87MG",
+        "cell_context": "A549",
         "concentration": "1.0 uM",
     },
     {
@@ -171,7 +175,7 @@ PRESETS: list[dict[str, Any]] = [
         "compound_name": "Nintedanib",
         "smiles_or_id": "CHEMBL502835",
         "target_disease": "pancreatic ductal adenocarcinoma",
-        "cell_context": "PANC1",
+        "cell_context": "A549",
         "concentration": "1.0 uM",
     },
     {
@@ -186,7 +190,7 @@ PRESETS: list[dict[str, Any]] = [
         "compound_name": "Ascorbic acid",
         "smiles_or_id": "CHEMBL196082",
         "target_disease": "glioblastoma",
-        "cell_context": "U87MG",
+        "cell_context": "A549",
         "concentration": "10.0 uM",
     },
 ]

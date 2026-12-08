@@ -330,10 +330,24 @@ export default function DossierView({
                 </div>
                 <GeneChips genes={screen.top_downregulated} tone="down" />
               </div>
+              {screen.cell_context_warning && (
+                <div
+                  className="rounded border px-2.5 py-2 text-[11px]"
+                  style={{ borderColor: "var(--status-warning)", color: "var(--text-secondary)" }}
+                >
+                  <strong style={{ color: "var(--status-warning)" }}>
+                    <span aria-hidden>!</span> Cell context
+                  </strong>{" "}
+                  {screen.cell_context_warning}
+                </div>
+              )}
               <div
                 className="rounded border px-2.5 py-2 text-[11px]"
                 style={{ borderColor: "var(--hairline)", color: "var(--text-tertiary)" }}
               >
+                Simulated in {screen.cell_line_simulated ?? "an unspecified line"}
+                {screen.cell_line_id ? ` (${screen.cell_line_id})` : ""}
+                {screen.control_cell_id ? `, control cell ${screen.control_cell_id}` : ""}.{" "}
                 {screen.mode === "CACHED_REPLAY"
                   ? `Replay of a live GPU run recorded ${screen.replay_provenance?.recorded_at}. No values were synthesised.`
                   : `Live GPU run, ${screen.generated_at}, ${screen.runtime_s}s.`}{" "}

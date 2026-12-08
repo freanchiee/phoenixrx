@@ -165,7 +165,8 @@ def test_controls_lookup_survives_key_spelling():
         eng = CellGemmaEngine()
         eng.controls = shape
         assert eng.controls_for("l1000")["genes"] == ["ROCK1", "RHOA"], label
-        assert list(eng.control_cell("l1000")) == [1.0, 2.0], label
+        expr, meta = eng.control_cell("l1000")
+        assert list(expr) == [1.0, 2.0], label
 
     eng = CellGemmaEngine()
     eng.controls = {"tahoe": entry, "sciplex": entry}
@@ -200,6 +201,34 @@ def test_mean_delta_is_read_whatever_shape_the_file_has():
         else:
             raise AssertionError(f"expected a failure for {why}")
     print("  mean_delta: list, wrapped, and gene-keyed forms all align")
+
+
+def test_control_cell_returns_the_models_own_prompt_sentence():
+    """The shipped control cells carry the ranked gene list the model expects."""
+    from cellgemma import CellGemmaEngine
+
+    eng = CellGemmaEngine()
+    eng.controls = {
+        "tahoe": {
+            "cell_line": "A549",
+            "cell_line_id": "CVCL_0023",
+            "genes": ["ROCK1", "RHOA"],
+            "cells": [{"cell_id": "c1", "prompt_sentence": "SERPINE1 NDRG1 GAPDH",
+                       "expression": [1.0, 2.0]}],
+        }
+    }
+    expr, meta = eng.control_cell("tahoe")
+    assert list(expr) == [1.0, 2.0]
+    assert meta["prompt_sentence"] == "SERPINE1 NDRG1 GAPDH"
+    assert meta["cell_id"] == "c1"
+
+    prompt = CellGemmaEngine.build_prompt(
+        eng, compound_name="Lenalidomide", smiles=None, concentration="1.0 uM",
+        control_expr=expr, baseline=expr, genes=["ROCK1", "RHOA"],
+        cell_context="A549", source_sentence=meta["prompt_sentence"],
+    )
+    assert "Source: SERPINE1 NDRG1 GAPDH" in prompt, prompt[:400]
+    print("  prompt uses the shipped source sentence verbatim")
 
 
 def test_citation_gate_strips_identifiers_no_tool_ever_returned():

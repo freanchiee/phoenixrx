@@ -186,6 +186,8 @@ class DecoderBundle:
     gene_index: dict[str, int]
     mean_delta_global: np.ndarray
     input_dim: int
+    cell_line: str | None = None
+    cell_line_id: str | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -344,20 +346,31 @@ class CellGemmaEngine:
             gene_index={g: i for i, g in enumerate(genes)},
             mean_delta_global=mean_vec,
             input_dim=input_dim,
+            cell_line=controls.get("cell_line"),
+            cell_line_id=controls.get("cell_line_id"),
         )
         self.decoders[name] = bundle
         return bundle
 
-    def control_cell(self, dataset: str | None = None, cell_index: int = 0) -> np.ndarray:
+    def control_cell(
+        self, dataset: str | None = None, cell_index: int = 0
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Return a control cell's expression vector and its metadata.
+
+        The released control cells carry a `prompt_sentence`: the ranked gene
+        list the model was trained to read. Use it verbatim when it is there,
+        rather than re-deriving one from the expression vector.
+        """
         name = dataset or self.dataset
         controls = self.controls_for(name)
         cells = controls.get("cells")
         if cells is None:                       # single cell stored inline
-            return np.asarray(controls["expression"], dtype=np.float32)
+            return np.asarray(controls["expression"], dtype=np.float32), {}
         cell = cells[cell_index % len(cells)]
-        if isinstance(cell, dict):
-            cell = cell.get("expression", cell)
-        return np.asarray(cell, dtype=np.float32)
+        if not isinstance(cell, dict):
+            return np.asarray(cell, dtype=np.float32), {}
+        meta = {k: v for k, v in cell.items() if k != "expression"}
+        return np.asarray(cell["expression"], dtype=np.float32), meta
 
     # ---------------- prompt ---------------- #
     @staticmethod
@@ -376,6 +389,7 @@ class CellGemmaEngine:
         baseline: np.ndarray,
         genes: list[str],
         cell_context: str | None = None,
+        source_sentence: str | None = None,
     ) -> str:
         lines = [f"Drug name: {compound_name}"]
         if smiles:
@@ -384,9 +398,10 @@ class CellGemmaEngine:
         if cell_context:
             lines.append(f"Cell line: {cell_context}")
         perturbation = "\n".join(lines)
+        source = source_sentence or self._rank_sentence(control_expr, genes)
         return (
             f"{PREAMBLE}\n\n{perturbation}\n\n"
-            f"Source: {self._rank_sentence(control_expr, genes)}\n\n"
+            f"Source: {source}\n\n"
             f"Mean Global prediction: {self._rank_sentence(baseline, genes)}\n"
             "Target: "
         )
@@ -478,8 +493,21 @@ class CellGemmaEngine:
         if not self.ready:
             self.load()
         bundle = self.decoder(dataset)
-        control_expr = self.control_cell(dataset, cell_index)
+        control_expr, cell_meta = self.control_cell(dataset, cell_index)
         baseline = np.maximum(control_expr + bundle.mean_delta_global, 0.0)
+
+        # The control cells that ship with the model fix the cell line. Asking
+        # for another context does not change what is simulated, so say so
+        # rather than let the caller believe their request was honoured.
+        simulated_line = bundle.cell_line
+        mismatch = None
+        if cell_context and simulated_line and cell_context.strip().upper() != simulated_line.upper():
+            mismatch = (
+                f"Requested cell context {cell_context!r}, but the control cells shipped "
+                f"for dataset {dataset or self.dataset!r} are {simulated_line}. The "
+                f"prediction is in {simulated_line}, not {cell_context}."
+            )
+            log.warning(mismatch)
 
         prompt = self.build_prompt(
             compound_name=compound_name,
@@ -488,7 +516,8 @@ class CellGemmaEngine:
             control_expr=control_expr,
             baseline=baseline,
             genes=bundle.genes,
-            cell_context=cell_context,
+            cell_context=simulated_line or cell_context,
+            source_sentence=cell_meta.get("prompt_sentence"),
         )
         raw = self.generate(prompt, max_new_tokens=max_new_tokens)
         up, down = self.parse_genes(raw, bundle.gene_index)
@@ -510,6 +539,12 @@ class CellGemmaEngine:
         return {
             "model": self.model_id,
             "dataset": dataset or self.dataset,
+            "cell_line_simulated": simulated_line,
+            "cell_line_id": bundle.cell_line_id,
+            "cell_context_requested": cell_context,
+            "cell_context_warning": mismatch,
+            "control_cell_id": cell_meta.get("cell_id"),
+            "used_model_prompt_sentence": bool(cell_meta.get("prompt_sentence")),
             "n_genes_called": len(up) + len(down),
             "raw_model_output_head": raw[:600],
             "top_upregulated": top_up,

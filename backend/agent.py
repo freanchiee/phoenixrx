@@ -161,6 +161,10 @@ invent a plausible citation to fill the gap, and never upgrade a thin evidence b
 toxicity cannot be rated LOW safety risk. Report the terminated NCT IDs.
 4. The CellGemma prediction is an unvalidated in-silico signal. Treat it as a hypothesis \
 generator, never as evidence of efficacy, and say that in your reasoning.
+4a. Check the cell line that was actually simulated against the disease. When the \
+model ran in a line that does not represent the indication, say so in \
+mechanistic_hypothesis and in key_uncertainties, and do not let the cellular score \
+carry the recommendation on its own.
 5. If a tool returns an "error" field, report that the check could not be completed \
 rather than treating it as a negative result.
 
@@ -265,7 +269,8 @@ def build_user_message(
 Compound: {compound_name}
 Compound identifier: {smiles_or_id or 'not supplied'}
 Target disease: {target_disease}
-Cell context: {cell_context or 'not specified'}
+Cell context requested: {cell_context or 'not specified'}
+Cell line actually simulated: {cellgemma.get('cell_line_simulated') or 'unknown'}{chr(10) + 'NOTE: ' + cellgemma['cell_context_warning'] if cellgemma.get('cell_context_warning') else ''}
 
 IN-SILICO TRANSCRIPTIONAL PREDICTION (google/cellgemma-e4b, dataset {cellgemma.get('dataset')})
 Mode: {cellgemma.get('mode')}

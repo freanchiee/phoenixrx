@@ -243,6 +243,12 @@ Download it as JSON or print to PDF from the dossier header.
 - **The disease signatures are literature-anchored consensus sets**, not patient-level
   differential expression. Seven diseases are covered; anything else gets pathway
   scoring only, and the cellular score is withheld.
+- **Every prediction runs in A549.** The control cells shipped with the model cover
+  A549 (tahoe, small molecules) and K562 (CRISPR) only, so that lung epithelial line
+  is the cellular context whatever indication you ask about. The API returns
+  `cell_line_simulated` and a `cell_context_warning` on every response, the dashboard
+  shows both, and the agent is told to weigh it. Raise it yourself before a judge
+  does: the evidence arm is indication-specific, the cellular arm is not.
 - **CellGemma's training skews to cancer cell lines and immune cells.** Non-oncology
   indications are out of distribution. The Lenalidomide → multiple myeloma preset is
   the positive control; Ripasudil → IPF is in the set deliberately as the weak case,

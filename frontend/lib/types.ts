@@ -74,6 +74,12 @@ export interface ScreenResult {
   smiles_or_id: string | null;
   target_disease: string;
   cell_context: string | null;
+  cell_line_simulated: string | null;
+  cell_line_id: string | null;
+  cell_context_requested: string | null;
+  cell_context_warning: string | null;
+  control_cell_id: string | null;
+  used_model_prompt_sentence: boolean;
   concentration: string;
   runtime_s?: number;
   n_genes_called: number;
