@@ -166,6 +166,22 @@ Deploy to Vercel as-is: set `NEXT_PUBLIC_BACKEND_URL` to the Modal URL in the
 project's environment variables, or leave it unset and type the URL in the UI.
 No CORS setup is needed beyond the `allow_origins=["*"]` the server already sends.
 
+### 2b. When something breaks: the doctor
+
+```bash
+cd backend
+python doctor.py              # inspect every model file, run a prediction, report
+python doctor.py --push       # also commit the report to diagnostics/ in this repo
+```
+
+It reports the real shapes of the model's files, which vary by dataset and do not
+always match the model card, then runs a prediction and the evidence APIs,
+catching each failure with its traceback instead of stopping at the first. One
+run answers what five round trips of copy-pasting a traceback would.
+
+`--push` needs a GitHub token in `GITHUB_TOKEN`; on Kaggle put it in Add-ons →
+Secrets. Use a fine-grained PAT scoped to this repo with Contents: read and write.
+
 ### 3. Run the offline tests
 
 ```bash
