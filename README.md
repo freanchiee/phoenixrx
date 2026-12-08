@@ -129,7 +129,7 @@ one warm through a presentation.
 
 1. New Kaggle notebook → right-hand panel: **Accelerator GPU T4 x2**, **Internet On**
    (needs a verified phone number on the Kaggle account).
-2. **Add Data → Upload** → `phoenixrx.zip`.
+2. The code clones itself from the public repo — nothing to upload.
 3. **File → Import Notebook** → `phoenixrx_kaggle.ipynb`, then run the cells.
 
 The URL lives as long as the session, up to about nine GPU hours, and Kaggle stops
