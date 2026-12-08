@@ -299,7 +299,7 @@ export default function Page() {
 
               {!health && (
                 <p className="text-[11px]" style={{ color: "var(--status-warning)" }}>
-                  Paste the Colab cloudflared URL above and connect first.
+                  Paste the backend URL above and connect first.
                 </p>
               )}
               {runError && (

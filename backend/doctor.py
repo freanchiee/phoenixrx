@@ -72,6 +72,8 @@ def section(title: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--skip-agent", action="store_true",
+                    help="do not run the Claude agent stage (saves API tokens)")
     ap.add_argument("--push", action="store_true", help="commit the report to the repo")
     ap.add_argument("--dataset", default=os.environ.get("CELLGEMMA_DATASET", "tahoe"))
     ap.add_argument("--compound", default="Lenalidomide")
@@ -169,6 +171,7 @@ def main() -> int:
         say(traceback.format_exc())
         say("```")
 
+    cellgemma_payload: dict | None = None
     if not args.skip_predict:
         section("prediction")
         try:
@@ -196,6 +199,16 @@ def main() -> int:
             rev = reversal_score(pred["lfc"], pred["genes"], args.disease)
             say(f"- reversal vs {args.disease}: {rev['status']} "
                 f"score={rev.get('reversal_score')} cellular={rev.get('cellular_score')}")
+            cellgemma_payload = {
+                "top_upregulated": pred["top_upregulated"],
+                "top_downregulated": pred["top_downregulated"],
+                "pathways": paths,
+                "reversal": rev,
+                "cell_line_simulated": pred.get("cell_line_simulated"),
+                "cell_context_warning": pred.get("cell_context_warning"),
+                "n_genes_called": pred["n_genes_called"],
+                "dataset": engine.dataset,
+            }
         except Exception:
             say("```")
             say(traceback.format_exc())
@@ -227,6 +240,55 @@ def main() -> int:
         say("```")
         say(traceback.format_exc())
         say("```")
+
+    if not args.skip_agent and cellgemma_payload and os.environ.get("ANTHROPIC_API_KEY"):
+        section("full agent triage (Claude + citation gate)")
+        try:
+            from agent import run_agent_triage
+
+            tool_calls: list[str] = []
+            dossier = None
+            error = None
+            for ev in run_agent_triage(
+                compound_name=args.compound,
+                smiles_or_id=None,
+                target_disease=args.disease,
+                cell_context=args.cell,
+                cellgemma=cellgemma_payload,
+            ):
+                if ev["type"] == "tool_call":
+                    tool_calls.append(ev.get("name") or ev.get("tool") or "?")
+                elif ev["type"] == "dossier":
+                    dossier = ev["dossier"]
+                elif ev["type"] == "error":
+                    error = ev["message"]
+            if error:
+                say(f"- **ERROR** {error}")
+            elif dossier:
+                say(f"- tools the agent actually called: {tool_calls}")
+                say(f"- recommendation: {dossier.get('recommendation')}")
+                say(f"- evidence_status: {dossier.get('evidence_status')}")
+                say(f"- citation_integrity: {dossier.get('citation_integrity')}")
+                say(f"- cellular_score={dossier.get('cellular_score')} "
+                    f"evidence_score={dossier.get('evidence_score')} "
+                    f"safety_risk_level={dossier.get('safety_risk_level')}")
+                say(f"- supporting citations: "
+                    f"{[c.get('id') for c in dossier.get('supporting_citations', [])]}")
+                say(f"- risk citations: "
+                    f"{[c.get('id') for c in dossier.get('contradicting_or_risk_citations', [])]}")
+                say(f"- citations stripped by the gate: "
+                    f"{[c.get('id') for c in dossier.get('rejected_unverifiable_citations', [])]}")
+                say(f"- assay: {dossier.get('recommended_wet_lab_assay')}")
+                say(f"- audit log entries: {len(dossier.get('audit_log') or [])}")
+            else:
+                say("- the agent finished without submitting a dossier")
+        except Exception:
+            say("```")
+            say(traceback.format_exc())
+            say("```")
+    elif not args.skip_agent:
+        section("full agent triage (Claude + citation gate)")
+        say("- skipped: no ANTHROPIC_API_KEY, or no prediction to triage")
 
     OUT_DIR.mkdir(exist_ok=True)
     report = OUT_DIR / f"{stamp}.md"

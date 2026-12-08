@@ -85,7 +85,7 @@ export default function ConnectionBar({
 
         <div className="flex flex-1 items-center gap-2">
           <label htmlFor="colab-url" className="sr-only">
-            Colab backend URL
+            Backend URL
           </label>
           <input
             id="colab-url"
@@ -136,7 +136,7 @@ export default function ConnectionBar({
                     : { color: "var(--text-tertiary)" }
                 }
               >
-                {m === "live" ? "Live Colab GPU" : "Cached benchmark replay"}
+                {m === "live" ? "Live GPU backend" : "Cached benchmark replay"}
               </button>
             ))}
           </div>
@@ -156,7 +156,7 @@ export default function ConnectionBar({
             {error ? (
               <>
                 <strong style={{ color: "var(--status-critical)" }}>✕ Backend unreachable.</strong> {error} — check
-                that the Colab notebook is still running and that the cloudflared URL is current.
+                that the backend is still running and that the URL is current.
               </>
             ) : (
               <>
