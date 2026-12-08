@@ -1,0 +1,384 @@
+"""
+CellGemma wrapper for PhoenixRx.
+
+Loads google/cellgemma-e4b (Apache 2.0, built on Gemma 4 E4B) plus a per-dataset
+ExpressionDecoder, and predicts the transcriptional response of a cell to a
+small-molecule perturbation.
+
+Prompt layout documented on the model card (google/cellgemma-e4b):
+
+    <preamble>
+
+    Drug name: ...
+    Drug SMILES: ...
+    Concentration: 0.5 uM
+
+    Source: <top-1000 expressed genes of the baseline cell, ranked>
+
+    Mean Global prediction: <dataset mean-shift prediction, ranked>
+    Target:
+
+The model answers with a ranked list of gene symbols prefixed "+" (up) or "-"
+(down); the decoder turns that ranked list back into continuous expression and
+log-fold-change vectors.
+
+Repo files used:
+    controls_sample.json                  -> per-dataset "genes" + "cells"
+    decoders/<dataset>/config.json        -> input_dim, hidden_dims
+    decoders/<dataset>/model.safetensors  -> decoder weights
+    decoders/<dataset>/mean_delta_global.json -> dataset-wide mean shift
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+log = logging.getLogger("phoenixrx.cellgemma")
+
+MODEL_ID = os.environ.get("CELLGEMMA_MODEL_ID", "google/cellgemma-e4b")
+DEFAULT_DATASET = os.environ.get("CELLGEMMA_DATASET", "l1000")
+TOP_K_SOURCE = 1000
+
+PREAMBLE = (
+    "Examine how the single-cell sample, captured in 'Source:', responds "
+    "transcriptionally to the perturbation under the stated experimental "
+    "conditions. You are given the dataset-wide average prediction in 'Mean "
+    "Global prediction:' and you need to predict the residual from that mean "
+    "to the true final expression."
+)
+
+TURN_TEMPLATE = "<bos><|turn>user\n{prompt}<turn|>\n<|turn>model\n"
+
+
+# --------------------------------------------------------------------------- #
+# Decoder
+# --------------------------------------------------------------------------- #
+def _build_decoder_module(input_dim: int, hidden_dims: list[int]):
+    """MLP that maps per-gene rank features -> a residual delta for that gene."""
+    import torch.nn as nn
+
+    class ExpressionDecoder(nn.Module):
+        def __init__(self, input_dim: int, hidden_dims: list[int], max_exp_arg: float = 88.0):
+            super().__init__()
+            self.max_exp_arg = max_exp_arg
+            self.bn0 = nn.BatchNorm1d(input_dim)
+            layers: list[nn.Module] = []
+            prev = input_dim
+            for h in hidden_dims:
+                layers += [nn.Linear(prev, h), nn.ReLU()]
+                prev = h
+            layers.append(nn.Linear(prev, 1))
+            self.mlp = nn.Sequential(*layers)
+
+        def forward(self, features, control_expression):
+            import torch
+
+            raw = self.mlp(self.bn0(features)).squeeze(-1)
+            # Keep predicted expression non-negative: a negative delta can at
+            # most take the gene down to zero, never below baseline.
+            arg = raw.clamp(max=self.max_exp_arg)
+            delta = torch.where(
+                arg >= 0,
+                arg,
+                control_expression * (torch.exp(arg) - 1.0),
+            )
+            return delta
+
+    return ExpressionDecoder(input_dim, hidden_dims)
+
+
+@dataclass
+class DecoderBundle:
+    module: Any
+    genes: list[str]
+    gene_index: dict[str, int]
+    mean_delta_global: np.ndarray
+    input_dim: int
+
+
+# --------------------------------------------------------------------------- #
+# Engine
+# --------------------------------------------------------------------------- #
+@dataclass
+class CellGemmaEngine:
+    dataset: str = DEFAULT_DATASET
+    model_id: str = MODEL_ID
+    load_in_4bit: bool = bool(int(os.environ.get("CELLGEMMA_4BIT", "0")))
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    tokenizer: Any = None
+    model: Any = None
+    decoders: dict[str, DecoderBundle] = field(default_factory=dict)
+    controls: dict[str, Any] | None = None
+    load_error: str | None = None
+
+    # ---------------- lifecycle ---------------- #
+    @property
+    def ready(self) -> bool:
+        return self.model is not None
+
+    def gpu_info(self) -> dict[str, Any]:
+        try:
+            import torch
+        except Exception:
+            return {"available": False, "reason": "torch not installed"}
+        if not torch.cuda.is_available():
+            return {"available": False, "reason": "no CUDA device"}
+        props = torch.cuda.get_device_properties(0)
+        free, total = torch.cuda.mem_get_info()
+        return {
+            "available": True,
+            "name": props.name,
+            "total_gb": round(total / 1e9, 2),
+            "free_gb": round(free / 1e9, 2),
+            "torch": torch.__version__,
+        }
+
+    def load(self) -> None:
+        """Load tokenizer + weights. Safe to call repeatedly."""
+        with self._lock:
+            if self.model is not None:
+                return
+            try:
+                import torch
+                from transformers import AutoModelForCausalLM, AutoTokenizer
+
+                kwargs: dict[str, Any] = {"device_map": "auto"}
+                if self.load_in_4bit:
+                    from transformers import BitsAndBytesConfig
+
+                    kwargs["quantization_config"] = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_compute_dtype=torch.bfloat16,
+                        bnb_4bit_quant_type="nf4",
+                    )
+                else:
+                    kwargs["dtype"] = torch.bfloat16
+
+                log.info("loading %s (%s)", self.model_id, "4bit" if self.load_in_4bit else "bf16")
+                self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+                self.model = AutoModelForCausalLM.from_pretrained(self.model_id, **kwargs)
+                self.model.eval()
+                self.load_error = None
+            except Exception as exc:  # pragma: no cover - environment dependent
+                self.load_error = f"{type(exc).__name__}: {exc}"
+                log.exception("CellGemma load failed")
+                raise
+
+    # ---------------- repo assets ---------------- #
+    def _hf_json(self, filename: str) -> Any:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(self.model_id, filename)
+        with open(path) as fh:
+            return json.load(fh)
+
+    def _load_controls(self) -> dict[str, Any]:
+        if self.controls is None:
+            self.controls = self._hf_json("controls_sample.json")
+        return self.controls
+
+    def decoder(self, dataset: str | None = None) -> DecoderBundle:
+        name = dataset or self.dataset
+        if name in self.decoders:
+            return self.decoders[name]
+
+        import torch
+        from huggingface_hub import hf_hub_download
+        from safetensors.torch import load_file
+
+        cfg = self._hf_json(f"decoders/{name}/config.json")
+        mdg = self._hf_json(f"decoders/{name}/mean_delta_global.json")
+        weights = load_file(hf_hub_download(self.model_id, f"decoders/{name}/model.safetensors"))
+
+        module = _build_decoder_module(int(cfg["input_dim"]), list(cfg["hidden_dims"]))
+        module.load_state_dict(weights)
+        module.eval()
+        if torch.cuda.is_available():
+            module = module.cuda()
+
+        controls = self._load_controls()[name]
+        genes = [g.upper() for g in controls["genes"]]
+        mean_vec = mdg["mean_delta_global"] if isinstance(mdg, dict) else mdg
+        bundle = DecoderBundle(
+            module=module,
+            genes=genes,
+            gene_index={g: i for i, g in enumerate(genes)},
+            mean_delta_global=np.asarray(mean_vec, dtype=np.float32),
+            input_dim=int(cfg["input_dim"]),
+        )
+        self.decoders[name] = bundle
+        return bundle
+
+    def control_cell(self, dataset: str | None = None, cell_index: int = 0) -> np.ndarray:
+        name = dataset or self.dataset
+        cells = self._load_controls()[name]["cells"]
+        cell = cells[cell_index % len(cells)]
+        return np.asarray(cell["expression"], dtype=np.float32)
+
+    # ---------------- prompt ---------------- #
+    @staticmethod
+    def _rank_sentence(values: np.ndarray, genes: list[str], k: int = TOP_K_SOURCE) -> str:
+        order = np.argsort(-values)
+        picked = [genes[i] for i in order[:k] if values[i] > 0]
+        return " ".join(picked)
+
+    def build_prompt(
+        self,
+        *,
+        compound_name: str,
+        smiles: str | None,
+        concentration: str,
+        control_expr: np.ndarray,
+        baseline: np.ndarray,
+        genes: list[str],
+        cell_context: str | None = None,
+    ) -> str:
+        lines = [f"Drug name: {compound_name}"]
+        if smiles:
+            lines.append(f"Drug SMILES: {smiles}")
+        lines.append(f"Concentration: {concentration}")
+        if cell_context:
+            lines.append(f"Cell line: {cell_context}")
+        perturbation = "\n".join(lines)
+        return (
+            f"{PREAMBLE}\n\n{perturbation}\n\n"
+            f"Source: {self._rank_sentence(control_expr, genes)}\n\n"
+            f"Mean Global prediction: {self._rank_sentence(baseline, genes)}\n"
+            "Target: "
+        )
+
+    # ---------------- generation ---------------- #
+    def generate(self, prompt: str, max_new_tokens: int = 2048, temperature: float = 0.7) -> str:
+        import torch
+
+        text = TURN_TEMPLATE.format(prompt=prompt)
+        enc = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)
+        enc = {k: v.to(self.model.device) for k, v in enc.items()}
+        with torch.inference_mode():
+            out = self.model.generate(
+                **enc,
+                do_sample=True,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+            )
+        new_tokens = out[0][enc["input_ids"].shape[-1] :]
+        return self.tokenizer.decode(new_tokens, skip_special_tokens=True)
+
+    @staticmethod
+    def parse_genes(text: str, gene_index: dict[str, int]) -> tuple[list[str], list[str]]:
+        up: list[str] = []
+        down: list[str] = []
+        for tok in text.split():
+            if tok.startswith("+"):
+                sym = tok[1:].upper()
+                if sym in gene_index:
+                    up.append(sym)
+            elif tok.startswith("-"):
+                sym = tok[1:].upper()
+                if sym in gene_index:
+                    down.append(sym)
+        return up, down
+
+    def reconstruct(
+        self,
+        *,
+        up: list[str],
+        down: list[str],
+        baseline: np.ndarray,
+        control_expr: np.ndarray,
+        bundle: DecoderBundle,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Ranked gene list -> continuous expression + log-fold-change."""
+        import torch
+
+        ranked = [(g, 1.0) for g in up] + [(g, 0.0) for g in down]
+        delta = np.zeros_like(baseline)
+        if not ranked:
+            return baseline.copy(), np.zeros_like(baseline)
+
+        n_up, n_down = float(len(up)), float(len(down))
+        idx = np.array([bundle.gene_index[g] for g, _ in ranked], dtype=np.int64)
+        feats = np.zeros((len(ranked), bundle.input_dim), dtype=np.float32)
+        for row, (gene, is_up) in enumerate(ranked):
+            gi = bundle.gene_index[gene]
+            feats[row, 0] = is_up
+            feats[row, 1] = float(row)
+            feats[row, 2] = n_up
+            feats[row, 3] = n_down
+            feats[row, 4] = baseline[gi]
+            feats[row, -1] = 1.0  # mean_global residual task
+
+        device = next(bundle.module.parameters()).device
+        f = torch.as_tensor(feats, device=device)
+        ctrl = torch.as_tensor(baseline[idx], device=device)
+        with torch.inference_mode():
+            pred = bundle.module(f, ctrl).float().cpu().numpy()
+
+        delta[idx] = pred
+        expression = np.maximum(baseline + delta, 0.0)
+        lfc = expression - control_expr
+        return expression, lfc
+
+    # ---------------- public API ---------------- #
+    def predict(
+        self,
+        *,
+        compound_name: str,
+        smiles: str | None = None,
+        concentration: str = "1.0 uM",
+        dataset: str | None = None,
+        cell_context: str | None = None,
+        cell_index: int = 0,
+        max_new_tokens: int = 2048,
+    ) -> dict[str, Any]:
+        if not self.ready:
+            self.load()
+        bundle = self.decoder(dataset)
+        control_expr = self.control_cell(dataset, cell_index)
+        baseline = np.maximum(control_expr + bundle.mean_delta_global, 0.0)
+
+        prompt = self.build_prompt(
+            compound_name=compound_name,
+            smiles=smiles,
+            concentration=concentration,
+            control_expr=control_expr,
+            baseline=baseline,
+            genes=bundle.genes,
+            cell_context=cell_context,
+        )
+        raw = self.generate(prompt, max_new_tokens=max_new_tokens)
+        up, down = self.parse_genes(raw, bundle.gene_index)
+        expression, lfc = self.reconstruct(
+            up=up, down=down, baseline=baseline, control_expr=control_expr, bundle=bundle
+        )
+
+        order = np.argsort(-lfc)
+        top_up = [
+            {"gene": bundle.genes[i], "lfc": round(float(lfc[i]), 4)}
+            for i in order[:25]
+            if lfc[i] > 0
+        ]
+        top_down = [
+            {"gene": bundle.genes[i], "lfc": round(float(lfc[i]), 4)}
+            for i in order[::-1][:25]
+            if lfc[i] < 0
+        ]
+        return {
+            "model": self.model_id,
+            "dataset": dataset or self.dataset,
+            "n_genes_called": len(up) + len(down),
+            "raw_model_output_head": raw[:600],
+            "top_upregulated": top_up,
+            "top_downregulated": top_down,
+            "expression": expression,
+            "lfc": lfc,
+            "genes": bundle.genes,
+        }

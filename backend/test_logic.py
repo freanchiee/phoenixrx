@@ -1,0 +1,161 @@
+"""
+Offline tests for the parts of PhoenixRx that do not need a GPU or network.
+
+    python -m pytest test_logic.py -q      (or just: python test_logic.py)
+
+Covers: pathway enrichment, disease-signature reversal, CellGemma output
+parsing, decoder feature assembly, and the citation-integrity gate.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from agent import _collect_ids, validate_citations
+from cellgemma import CellGemmaEngine
+from pathways import PATHWAYS, reversal_score, score_pathways
+
+GENES = sorted({g for p in PATHWAYS.values() for g in p["genes"]} | {f"FILLER{i}" for i in range(400)})
+IDX = {g: i for i, g in enumerate(GENES)}
+
+
+def _lfc_pushing(up: list[str], down: list[str], magnitude: float = 3.0) -> np.ndarray:
+    rng = np.random.default_rng(7)
+    lfc = rng.normal(0, 0.05, size=len(GENES)).astype(np.float32)
+    for g in up:
+        if g in IDX:
+            lfc[IDX[g]] = magnitude
+    for g in down:
+        if g in IDX:
+            lfc[IDX[g]] = -magnitude
+    return lfc
+
+
+def test_pathway_enrichment_finds_the_planted_set():
+    target = "ROCK / actin cytoskeleton contractility"
+    lfc = _lfc_pushing(PATHWAYS[target]["genes"], [])
+    res = score_pathways(lfc, GENES, n_permutations=500)
+    assert res, "no pathway reached minimum overlap"
+    assert res[0]["pathway"] == target, res[0]["pathway"]
+    assert res[0]["direction"] == "up"
+    assert res[0]["p_value"] <= 0.01
+    assert res[0]["source"]
+    print(f"  enrichment: {res[0]['pathway']} z={res[0]['z']} p={res[0]['p_value']}")
+
+
+def test_reversal_positive_when_disease_signature_is_opposed():
+    sig = __import__("pathways").DISEASE_SIGNATURES["idiopathic pulmonary fibrosis"]
+    # Compound pushes disease-up genes down and disease-down genes up.
+    lfc = _lfc_pushing(up=sig["down"], down=sig["up"])
+    r = reversal_score(lfc, GENES, "idiopathic pulmonary fibrosis", n_permutations=500)
+    assert r["status"] == "SCORED"
+    assert r["reversal_score"] > 0, r
+    assert r["cellular_score"] > 50
+    assert r["p_value"] <= 0.05
+    print(f"  reversal: {r['reversal_score']} z={r['z']} score={r['cellular_score']}")
+
+
+def test_reversal_negative_when_signature_is_reinforced():
+    sig = __import__("pathways").DISEASE_SIGNATURES["idiopathic pulmonary fibrosis"]
+    lfc = _lfc_pushing(up=sig["up"], down=sig["down"])
+    r = reversal_score(lfc, GENES, "idiopathic pulmonary fibrosis", n_permutations=500)
+    assert r["reversal_score"] < 0, r
+    assert "sensitisation" in r["interpretation"]
+    print(f"  sensitisation: {r['reversal_score']} z={r['z']}")
+
+
+def test_unknown_disease_withholds_a_score_instead_of_guessing():
+    lfc = _lfc_pushing(["ROCK1"], ["RHOA"])
+    r = reversal_score(lfc, GENES, "a disease nobody has curated", n_permutations=200)
+    assert r["status"] == "NO_SIGNATURE"
+    assert r["cellular_score"] is None
+    print("  unknown disease -> NO_SIGNATURE, score withheld")
+
+
+def test_parse_genes_keeps_signs_and_drops_unknown_symbols():
+    text = "+ROCK1 -RHOA +MYL9 +NOT_A_REAL_GENE -cfl1 noise"
+    up, down = CellGemmaEngine.parse_genes(text, IDX)
+    assert up == ["ROCK1", "MYL9"], up
+    assert down == ["RHOA", "CFL1"], down
+    print(f"  parsed up={up} down={down}")
+
+
+def test_decoder_features_are_built_without_a_gpu():
+    import torch.nn as nn
+
+    from cellgemma import DecoderBundle, _build_decoder_module
+
+    bundle = DecoderBundle(
+        module=_build_decoder_module(8, [16, 8]).eval(),
+        genes=GENES,
+        gene_index=IDX,
+        mean_delta_global=np.zeros(len(GENES), dtype=np.float32),
+        input_dim=8,
+    )
+    for m in bundle.module.modules():
+        if isinstance(m, nn.BatchNorm1d):
+            m.eval()
+    baseline = np.full(len(GENES), 2.0, dtype=np.float32)
+    control = baseline.copy()
+    expr, lfc = CellGemmaEngine().reconstruct(
+        up=["ROCK1", "MYL9"], down=["RHOA"], baseline=baseline, control_expr=control, bundle=bundle
+    )
+    assert expr.shape == lfc.shape == baseline.shape
+    assert (expr >= 0).all(), "predicted expression must stay non-negative"
+    touched = {IDX["ROCK1"], IDX["MYL9"], IDX["RHOA"]}
+    untouched = [i for i in range(len(GENES)) if i not in touched]
+    assert np.allclose(lfc[untouched], 0.0), "genes the model did not call must not move"
+    print(f"  reconstruct: 3 genes moved, {len(untouched)} untouched")
+
+
+def test_citation_gate_strips_identifiers_no_tool_ever_returned():
+    tool_payload = {
+        "results": [{"pmid": "31234567", "doi": "10.1016/j.cell.2020.01.001"}],
+        "studies": [{"nct_id": "NCT01234567"}],
+        "chembl": {"chembl_id": "CHEMBL848"},
+    }
+    seen: set[str] = set()
+    _collect_ids(tool_payload, seen)
+    assert "31234567" in seen and "NCT01234567" in seen and "CHEMBL848" in seen
+
+    dossier = {
+        "supporting_citations": [
+            {"id": "PMID: 31234567", "id_type": "PMID", "claim_supported": "real"},
+            {"id": "99999999", "id_type": "PMID", "claim_supported": "invented"},
+        ],
+        "contradicting_or_risk_citations": [
+            {"id": "NCT01234567", "id_type": "NCT", "risk_or_contradiction": "real"},
+        ],
+        "evidence_status": "SUPPORTED",
+    }
+    out = validate_citations(dossier, seen)
+    assert out["citation_integrity"] == "FAILED"
+    assert len(out["supporting_citations"]) == 1
+    assert out["rejected_unverifiable_citations"][0]["id"] == "99999999"
+    print(f"  citation gate: {out['citation_integrity_note']}")
+
+
+def test_zero_citations_forces_novel_unverified():
+    out = validate_citations(
+        {"supporting_citations": [], "contradicting_or_risk_citations": [],
+         "evidence_status": "SUPPORTED"},
+        set(),
+    )
+    assert out["evidence_status"] == "NOVEL_UNVERIFIED"
+    assert out["citation_integrity"] == "NO_CITATIONS"
+    print("  no citations -> evidence_status forced to NOVEL_UNVERIFIED")
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for t in tests:
+        try:
+            print(f"{t.__name__}:")
+            t()
+            print("  PASS")
+        except Exception as exc:
+            failed += 1
+            print(f"  FAIL {type(exc).__name__}: {exc}")
+    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+    raise SystemExit(1 if failed else 0)

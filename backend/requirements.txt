@@ -1,0 +1,16 @@
+# PhoenixRx backend
+transformers>=4.57
+torch>=2.4
+accelerate>=1.0
+safetensors>=0.4
+huggingface_hub>=0.26
+numpy>=1.26
+fastapi>=0.115
+uvicorn[standard]>=0.32
+pydantic>=2.9
+httpx>=0.27
+anthropic>=0.40
+# Colab only: 4-bit loading on a T4
+# bitsandbytes>=0.44
+# Deployment to a serverless GPU (see modal_app.py)
+modal>=1.0

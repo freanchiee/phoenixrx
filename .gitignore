@@ -1,0 +1,6 @@
+.venv/
+.modal_url
+__pycache__/
+*.pyc
+backend/cache/
+frontend/.env.local

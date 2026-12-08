@@ -1,0 +1,77 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces and text */
+  --surface-0: #07090f;
+  --surface-1: #0b0f17;
+  --surface-2: #121826;
+  --surface-3: #1b2335;
+  --hairline: #263047;
+  --text-primary: #eef2f8;
+  --text-secondary: #97a3ba;
+  --text-tertiary: #6b7688;
+
+  /* Diverging pair for log-fold-change: cool = down, warm = up.
+     Validated against surface #0b0f17 (all-pairs CVD dE 20.7, normal 30.7). */
+  --div-down: #338ced;
+  --div-up: #eb6263;
+  --div-mid: #383838;
+
+  /* Fixed status palette. Never reused as a series color; always shipped with
+     an icon and a text label, never color alone. */
+  --status-good: #0aac23;
+  --status-warning: #fbb315;
+  --status-serious: #f18a59;
+  --status-critical: #dc3c3d;
+}
+
+html,
+body {
+  background: var(--surface-0);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+.hairline {
+  border-color: var(--hairline);
+}
+
+/* Thin, recessive scrollbars inside the trace and dossier panes */
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-3) transparent;
+}
+.scroll-thin::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: var(--surface-3);
+  border-radius: 9999px;
+}
+
+@media print {
+  :root {
+    color-scheme: light;
+  }
+  html,
+  body {
+    background: #ffffff;
+    color: #111111;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-plain {
+    background: #ffffff !important;
+    color: #111111 !important;
+    border-color: #cccccc !important;
+  }
+  .print-break {
+    break-inside: avoid;
+  }
+}
