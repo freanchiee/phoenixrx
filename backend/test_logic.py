@@ -269,6 +269,62 @@ def test_zero_citations_forces_novel_unverified():
     print("  no citations -> evidence_status forced to NOVEL_UNVERIFIED")
 
 
+def test_opentargets_degrades_one_slice_at_a_time():
+    """A stale field in one slice of the drug record must not blank the rest."""
+    import evidence
+
+    calls = []
+
+    def fake_graphql(query, variables):
+        calls.append(query)
+        if "DrugIndications" in query:
+            raise RuntimeError("HTTP 400 from Open Targets: Cannot query field 'count'")
+        if "DrugCore" in query:
+            return {"drug": {"id": "CHEMBL468", "name": "Thalidomide",
+                             "drugType": "Small molecule",
+                             "maximumClinicalStage": "Phase IV",
+                             "tradeNames": [{"label": "Thalomid", "source": "ChEMBL"}],
+                             "drugWarnings": [
+                                 {"warningType": "Withdrawn", "toxicityClass": "teratogenicity",
+                                  "country": "Germany", "year": 1961, "description": "withdrawn"},
+                                 {"warningType": "Black Box Warning", "toxicityClass": "teratogenicity",
+                                  "efoTerm": None, "country": "US", "year": 1998,
+                                  "description": "boxed"},
+                             ]}}
+        if "DrugMoa" in query:
+            return {"drug": {"mechanismsOfAction": {"rows": [
+                {"mechanismOfAction": "Cereblon binder", "actionType": "MODULATOR",
+                 "targetName": "CRBN", "targets": [{"id": "ENSG00000113851",
+                                                    "approvedSymbol": "CRBN"}],
+                 "references": [{"source": "DailyMed", "ids": ["x"], "urls": ["u"]}]}]}}}
+        return {"drug": {"adverseEvents": {"count": 2, "criticalValue": 3.1, "rows": [
+            {"name": "neuropathy", "count": 10, "logLR": 5.0, "meddraCode": "1"}]}}}
+
+    real_graphql, real_chembl = evidence._graphql, evidence._chembl_lookup
+    evidence._graphql = fake_graphql
+    evidence._chembl_lookup = lambda q: {"chembl_id": "CHEMBL468", "max_phase": 4,
+                                         "drug_warnings": []}
+    try:
+        out = evidence.query_opentargets_chembl("thalidomide")
+    finally:
+        evidence._graphql, evidence._chembl_lookup = real_graphql, real_chembl
+
+    ot = out["open_targets"]
+    assert ot["name"] == "Thalidomide"
+    assert ot["max_clinical_stage"] == "Phase IV"
+    # withdrawal is derived from drugWarnings now, not a removed boolean field
+    assert ot["has_been_withdrawn"] is True
+    assert ot["withdrawn_warnings"][0]["toxicity_class"] == "teratogenicity"
+    assert len(ot["black_box_warnings"]) == 1
+    assert ot["trade_names"] == ["Thalomid"]
+    assert ot["mechanisms_of_action"][0]["target_symbols"] == ["CRBN"]
+    assert ot["adverse_event_count"] == 2
+    # the slice that failed is empty AND declared
+    assert ot["approved_or_trialled_indications"] == []
+    assert any("indications" in n for n in ot["partial_failures"])
+    print(f"  degraded gracefully: {ot['partial_failures']}")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

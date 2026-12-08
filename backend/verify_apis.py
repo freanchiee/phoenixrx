@@ -43,9 +43,12 @@ def main() -> int:
     check(
         "Open Targets",
         bool(otd.get("name") or otd.get("chembl_id")),
-        f"{otd.get('name')} · withdrawn={otd.get('has_been_withdrawn')} · "
-        f"boxed_warning={otd.get('black_box_warning')} · "
-        f"{len(otd.get('mechanisms_of_action', []))} mechanisms",
+        f"{otd.get('name')} · stage={otd.get('max_clinical_stage')} · "
+        f"withdrawn={otd.get('has_been_withdrawn')} · "
+        f"warning_types={otd.get('warning_types')} · "
+        f"{len(otd.get('mechanisms_of_action', []))} mechanisms"
+        + (f" · DEGRADED {otd['partial_failures']}" if otd.get("partial_failures") else "")
+        + (f" · ERROR {otd['error']}" if otd.get("error") else ""),
     )
     warnings = [w.get("warning_class") for w in (ot.get("chembl") or {}).get("drug_warnings", [])]
     if warnings:

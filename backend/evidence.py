@@ -232,26 +232,65 @@ query DrugInfo($q: String!) {
 }
 """
 
-_OT_DRUG_DETAIL = """
-query Drug($id: String!) {
+# Open Targets v4 moved several Drug fields (schema checked 8 Dec 2026):
+#   maximumClinicalTrialPhase -> maximumClinicalStage (a String)
+#   isApproved / hasBeenWithdrawn / blackBoxWarning   -> gone; withdrawal now
+#                                                        comes from drugWarnings
+#   tradeNames / synonyms      -> [DrugLabelAndSource] objects, not [String]
+#   indications rows           -> maxClinicalStage, not maxPhaseForIndication
+#   adverseEvents              -> takes page: Pagination
+# The query is split so that one part going stale degrades that part only
+# instead of 400-ing the whole call.
+_OT_DRUG_CORE = """
+query DrugCore($id: String!) {
   drug(chemblId: $id) {
     id
     name
-    tradeNames
-    synonyms
     drugType
-    maximumClinicalTrialPhase
-    isApproved
-    hasBeenWithdrawn
-    blackBoxWarning
     description
+    maximumClinicalStage
+    tradeNames { label source }
+    drugWarnings { warningType toxicityClass description country year efoTerm }
+  }
+}
+"""
+
+_OT_DRUG_MOA = """
+query DrugMoa($id: String!) {
+  drug(chemblId: $id) {
     mechanismsOfAction {
-      rows { mechanismOfAction actionType targetName
-             targets { id approvedSymbol }
-             references { source ids urls } }
+      uniqueActionTypes
+      rows {
+        mechanismOfAction
+        actionType
+        targetName
+        targets { id approvedSymbol }
+        references { source ids urls }
+      }
     }
-    indications { count rows { maxPhaseForIndication disease { id name } } }
-    adverseEvents { count rows { name count logLR } }
+  }
+}
+"""
+
+_OT_DRUG_INDICATIONS = """
+query DrugIndications($id: String!) {
+  drug(chemblId: $id) {
+    indications {
+      count
+      rows { id maxClinicalStage disease { id name } }
+    }
+  }
+}
+"""
+
+_OT_DRUG_ADVERSE = """
+query DrugAdverse($id: String!) {
+  drug(chemblId: $id) {
+    adverseEvents(page: {index: 0, size: 15}) {
+      count
+      criticalValue
+      rows { name count logLR meddraCode }
+    }
   }
 }
 """
@@ -266,13 +305,34 @@ query Target($q: String!) {
 
 
 def _graphql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    """POST a GraphQL query. A schema mismatch answers 400 with the reason in
+    the body, so read the body before raising -- otherwise the real cause
+    ("Cannot query field X") is lost behind a bare status code."""
     with _client() as c:
         r = c.post(OPENTARGETS, json={"query": query, "variables": variables})
-        r.raise_for_status()
+        if r.status_code >= 400:
+            detail = ""
+            try:
+                errs = r.json().get("errors") or []
+                detail = "; ".join(str(e.get("message", e))[:200] for e in errs[:3])
+            except Exception:
+                detail = r.text[:300]
+            raise RuntimeError(f"HTTP {r.status_code} from Open Targets: {detail}")
         payload = r.json()
     if payload.get("errors"):
         raise RuntimeError(str(payload["errors"])[:400])
     return payload.get("data") or {}
+
+
+def _ot_part(query: str, ot_id: str, label: str, notes: list[str]) -> dict[str, Any]:
+    """One slice of the drug record. A failure is recorded and returns {}, so a
+    stale field in one slice cannot blank out the rest of the answer."""
+    try:
+        return (_graphql(query, {"id": ot_id}) or {}).get("drug") or {}
+    except Exception as exc:
+        log.warning("open targets %s failed: %s", label, exc)
+        notes.append(f"{label}: {type(exc).__name__}: {exc}")
+        return {}
 
 
 def _chembl_lookup(name_or_id: str) -> dict[str, Any]:
@@ -367,27 +427,51 @@ def query_opentargets_chembl(compound_or_target: str) -> dict[str, Any]:
     result["chembl"] = chembl
 
     ot_id = chembl.get("chembl_id")
+    notes: list[str] = []
     try:
         if not ot_id:
             hits = (_graphql(_OT_DRUG_QUERY, {"q": compound_or_target})
                     .get("search", {}) or {}).get("hits", [])
             ot_id = hits[0]["id"] if hits else None
         if ot_id:
-            drug = (_graphql(_OT_DRUG_DETAIL, {"id": ot_id}) or {}).get("drug")
-            if drug:
-                moa = (drug.get("mechanismsOfAction") or {}).get("rows", []) or []
-                ind = (drug.get("indications") or {})
-                aes = (drug.get("adverseEvents") or {})
+            core = _ot_part(_OT_DRUG_CORE, ot_id, "core", notes)
+            if core:
+                moa_part = _ot_part(_OT_DRUG_MOA, ot_id, "mechanisms", notes)
+                ind_part = _ot_part(_OT_DRUG_INDICATIONS, ot_id, "indications", notes)
+                ae_part = _ot_part(_OT_DRUG_ADVERSE, ot_id, "adverse_events", notes)
+                moa = (moa_part.get("mechanismsOfAction") or {}).get("rows", []) or []
+                ind = ind_part.get("indications") or {}
+                aes = ae_part.get("adverseEvents") or {}
+                warnings = core.get("drugWarnings") or []
+                withdrawn = [w for w in warnings
+                             if (w.get("warningType") or "").lower() == "withdrawn"]
                 result["open_targets"] = {
-                    "chembl_id": drug.get("id"),
-                    "name": drug.get("name"),
-                    "drug_type": drug.get("drugType"),
-                    "max_clinical_trial_phase": drug.get("maximumClinicalTrialPhase"),
-                    "is_approved": drug.get("isApproved"),
-                    "has_been_withdrawn": drug.get("hasBeenWithdrawn"),
-                    "black_box_warning": drug.get("blackBoxWarning"),
-                    "trade_names": drug.get("tradeNames", [])[:6],
-                    "description": drug.get("description"),
+                    "chembl_id": core.get("id"),
+                    "name": core.get("name"),
+                    "drug_type": core.get("drugType"),
+                    "max_clinical_stage": core.get("maximumClinicalStage"),
+                    # Open Targets no longer exposes isApproved / hasBeenWithdrawn /
+                    # blackBoxWarning. These are derived, and say so.
+                    "has_been_withdrawn": bool(withdrawn),
+                    "withdrawn_warnings": [
+                        {"toxicity_class": w.get("toxicityClass"),
+                         "country": w.get("country"),
+                         "year": w.get("year"),
+                         "description": w.get("description")}
+                        for w in withdrawn
+                    ][:6],
+                    "black_box_warnings": [
+                        {"toxicity_class": w.get("toxicityClass"),
+                         "efo_term": w.get("efoTerm"),
+                         "country": w.get("country"),
+                         "year": w.get("year"),
+                         "description": w.get("description")}
+                        for w in warnings
+                        if (w.get("warningType") or "").lower() in ("black box warning", "boxed warning")
+                    ][:6],
+                    "warning_types": sorted({w.get("warningType") for w in warnings if w.get("warningType")}),
+                    "trade_names": [t.get("label") for t in (core.get("tradeNames") or [])][:6],
+                    "description": core.get("description"),
                     "mechanisms_of_action": [
                         {
                             "mechanism": m.get("mechanismOfAction"),
@@ -406,18 +490,23 @@ def query_opentargets_chembl(compound_or_target: str) -> dict[str, Any]:
                     "approved_or_trialled_indications": [
                         {"disease": (row.get("disease") or {}).get("name"),
                          "efo_id": (row.get("disease") or {}).get("id"),
-                         "max_phase": row.get("maxPhaseForIndication")}
+                         "max_clinical_stage": row.get("maxClinicalStage")}
                         for row in (ind.get("rows") or [])
                     ][:40],
                     "indication_count": ind.get("count"),
                     "top_adverse_events": [
                         {"event": r.get("name"), "reports": r.get("count"),
-                         "log_likelihood_ratio": r.get("logLR")}
+                         "log_likelihood_ratio": r.get("logLR"),
+                         "meddra_code": r.get("meddraCode")}
                         for r in (aes.get("rows") or [])
                     ][:15],
                     "adverse_event_count": aes.get("count"),
-                    "url": f"https://platform.opentargets.org/drug/{drug.get('id')}",
+                    "adverse_event_critical_value": aes.get("criticalValue"),
+                    "url": f"https://platform.opentargets.org/drug/{core.get('id')}",
                 }
+                if notes:
+                    # Degraded, and the dossier must be able to see that it is.
+                    result["open_targets"]["partial_failures"] = notes
         if not result["open_targets"]:
             hits = (_graphql(_OT_TARGET_QUERY, {"q": compound_or_target})
                     .get("search", {}) or {}).get("hits", [])
@@ -428,6 +517,8 @@ def query_opentargets_chembl(compound_or_target: str) -> dict[str, Any]:
                     "name": hits[0]["name"],
                     "url": f"https://platform.opentargets.org/target/{hits[0]['id']}",
                 }
+        if not result["open_targets"] and ot_id and notes:
+            result["open_targets"] = {"error": "; ".join(notes)}
     except Exception as exc:
         log.warning("opentargets failed: %s", exc)
         result["open_targets"] = {"error": f"{type(exc).__name__}: {exc}"}

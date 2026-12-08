@@ -215,7 +215,13 @@ def main() -> int:
             f"{' ERROR ' + ct['error'] if ct.get('error') else ''}")
         ot = evidence.query_opentargets_chembl("thalidomide")
         say(f"- ChEMBL/Open Targets: {ot['chembl'].get('chembl_id')}, "
-            f"withdrawn={ot['open_targets'].get('has_been_withdrawn')}")
+            f"stage={ot['open_targets'].get('max_clinical_stage')}, "
+            f"withdrawn={ot['open_targets'].get('has_been_withdrawn')}, "
+            f"warning_types={ot['open_targets'].get('warning_types')}, "
+            f"indications={ot['open_targets'].get('indication_count')}, "
+            f"moa={len(ot['open_targets'].get('mechanisms_of_action') or [])}, "
+            f"partial_failures={ot['open_targets'].get('partial_failures') or 'none'}, "
+            f"error={ot['open_targets'].get('error') or 'none'}")
     except Exception:
         say("```")
         say(traceback.format_exc())
@@ -242,19 +248,50 @@ def main() -> int:
                                 capture_output=True, text=True).stdout.strip()
         slug = remote.split("github.com/")[-1].removesuffix(".git")
         authed = f"https://x-access-token:{token}@github.com/{slug}.git"
-        cmds = [
-            ["git", "-C", str(REPO), "add", str(report)],
-            ["git", "-C", str(REPO), "-c", "user.email=doctor@phoenixrx", "-c", "user.name=PhoenixRx doctor",
-             "commit", "-m", f"diagnostics: {stamp}"],
-            ["git", "-C", str(REPO), "push", authed, "HEAD:main"],
-        ]
-        for cmd in cmds:
+        git = ["git", "-C", str(REPO)]
+        ident = ["-c", "user.email=doctor@phoenixrx", "-c", "user.name=PhoenixRx doctor"]
+
+        def run(cmd):
             r = subprocess.run(cmd, capture_output=True, text=True)
             shown = " ".join(c if token not in c else "<repo url>" for c in cmd)
+            return r, shown
+
+        for cmd in (git + ["add", str(report)],
+                    git + ident + ["commit", "-m", f"diagnostics: {stamp}"]):
+            r, shown = run(cmd)
             if r.returncode != 0:
                 print(f"push step failed: {shown}\n{r.stderr.strip()[:400]}")
                 return 1
-        print(f"pushed diagnostics/{report.name} to {slug}")
+
+        # The clone is usually behind origin (someone pushed a fix while this
+        # notebook was running), so rebase onto origin before every attempt.
+        for attempt in range(1, 4):
+            r, shown = run(git + ["fetch", authed, "main"])
+            if r.returncode != 0:
+                print(f"fetch failed: {shown}\n{r.stderr.strip()[:400]}")
+                return 1
+            r, _ = run(git + ident + ["rebase", "FETCH_HEAD"])
+            if r.returncode != 0:
+                run(git + ["rebase", "--abort"])
+                # Nothing to reconcile by hand: the report is a new file, so
+                # re-commit it on top of origin instead of merging.
+                run(git + ["reset", "--hard", "FETCH_HEAD"])
+                report.parent.mkdir(parents=True, exist_ok=True)
+                report.write_text("\n".join(lines) + "\n")
+                run(git + ["add", str(report)])
+                r, shown = run(git + ident + ["commit", "-m", f"diagnostics: {stamp}"])
+                if r.returncode != 0:
+                    print(f"push step failed: {shown}\n{r.stderr.strip()[:400]}")
+                    return 1
+            r, shown = run(git + ["push", authed, "HEAD:main"])
+            if r.returncode == 0:
+                print(f"pushed diagnostics/{report.name} to {slug}")
+                break
+            print(f"push attempt {attempt} rejected; retrying after a rebase")
+        else:
+            print(f"push failed after 3 attempts:\n{r.stderr.strip()[:400]}")
+            print(f"The report is on disk at {report}.")
+            return 1
 
     return 0
 

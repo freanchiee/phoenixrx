@@ -476,9 +476,11 @@ def _digest(tool: str, payload: Any) -> str:
         ch = payload.get("chembl", {}) or {}
         ot = payload.get("open_targets", {}) or {}
         return (
-            f"{ch.get('chembl_id')} / phase {ot.get('max_clinical_trial_phase', ch.get('max_phase'))}; "
+            f"{ch.get('chembl_id')} / stage {ot.get('max_clinical_stage') or ch.get('max_phase')}; "
             f"{len(ot.get('mechanisms_of_action', []))} MoA rows, "
             f"{len(ch.get('drug_warnings', []))} drug warnings, "
-            f"withdrawn={ot.get('has_been_withdrawn')}, boxed={ot.get('black_box_warning')}"
+            f"withdrawn={ot.get('has_been_withdrawn')}, "
+            f"boxed={len(ot.get('black_box_warnings') or [])}"
+            + (f" [degraded: {ot['partial_failures']}]" if ot.get("partial_failures") else "")
         )
     return json.dumps(payload, default=str)[:200]
