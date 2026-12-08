@@ -80,17 +80,58 @@ def test_parse_genes_keeps_signs_and_drops_unknown_symbols():
     print(f"  parsed up={up} down={down}")
 
 
+def _fake_decoder_state(input_dim: int = 13, hidden=(32, 16, 8)):
+    """A state dict shaped like a released decoder: shared BatchNorm + Linears."""
+    import torch
+
+    state = {
+        "bn0.weight": torch.ones(input_dim),
+        "bn0.bias": torch.zeros(input_dim),
+        "bn0.running_mean": torch.zeros(input_dim),
+        "bn0.running_var": torch.ones(input_dim),
+        "bn0.num_batches_tracked": torch.tensor(0),
+        "mlp.0.weight": torch.ones(input_dim),
+        "mlp.0.bias": torch.zeros(input_dim),
+        "mlp.0.running_mean": torch.zeros(input_dim),
+        "mlp.0.running_var": torch.ones(input_dim),
+        "mlp.0.num_batches_tracked": torch.tensor(0),
+    }
+    prev, idx = input_dim, 1
+    for h in (*hidden, 1):
+        state[f"mlp.{idx}.weight"] = torch.zeros(h, prev)
+        state[f"mlp.{idx}.bias"] = torch.zeros(h)
+        prev, idx = h, idx + 2
+    return state
+
+
+def test_decoder_is_built_from_the_checkpoint_shapes():
+    """The released decoders carry their own widths; never assume ours."""
+    from cellgemma import _build_decoder_module
+
+    state = _fake_decoder_state()
+    module, input_dim = _build_decoder_module(state)
+    assert input_dim == 13, input_dim
+    module.load_state_dict(state, strict=True)       # raises if a shape is wrong
+    assert module.bn0 is module.mlp[0], "bn0 must be the same module as mlp[0]"
+    names = [type(m).__name__ for m in module.mlp]
+    assert names[0] == "BatchNorm1d" and names.count("Linear") == 4, names
+    print(f"  decoder: input_dim={input_dim} layers={names}")
+
+
 def test_decoder_features_are_built_without_a_gpu():
     import torch.nn as nn
 
     from cellgemma import DecoderBundle, _build_decoder_module
 
+    state = _fake_decoder_state()
+    module, input_dim = _build_decoder_module(state)
+    module.load_state_dict(state, strict=True)
     bundle = DecoderBundle(
-        module=_build_decoder_module(8, [16, 8]).eval(),
+        module=module.eval(),
         genes=GENES,
         gene_index=IDX,
         mean_delta_global=np.zeros(len(GENES), dtype=np.float32),
-        input_dim=8,
+        input_dim=input_dim,
     )
     for m in bundle.module.modules():
         if isinstance(m, nn.BatchNorm1d):

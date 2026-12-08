@@ -60,38 +60,75 @@ TURN_TEMPLATE = "<bos><|turn>user\n{prompt}<turn|>\n<|turn>model\n"
 # --------------------------------------------------------------------------- #
 # Decoder
 # --------------------------------------------------------------------------- #
-def _build_decoder_module(input_dim: int, hidden_dims: list[int]):
-    """MLP that maps per-gene rank features -> a residual delta for that gene."""
+DECODER_ACTIVATION = os.environ.get("CELLGEMMA_DECODER_ACT", "relu").lower()
+
+
+def _activation():
     import torch.nn as nn
 
+    return {"relu": nn.ReLU, "gelu": nn.GELU, "silu": nn.SiLU}.get(DECODER_ACTIVATION, nn.ReLU)()
+
+
+def _build_decoder_module(state: dict, max_exp_arg: float = 88.0):
+    """
+    Build the ExpressionDecoder to match the checkpoint, not a guess.
+
+    The released decoders are a BatchNorm1d followed by a stack of Linear
+    layers with an activation between them, and the BatchNorm is the same
+    module instance as `bn0`, so it appears twice in the state dict (as
+    `bn0.*` and as `mlp.0.*`). Deriving the shapes from the tensors means the
+    loader works for every per-dataset decoder, whatever width it was trained
+    at, and `strict=True` still catches a real mismatch.
+    """
+    import torch.nn as nn
+
+    idxs = sorted({int(k.split(".")[1]) for k in state if k.startswith("mlp.") and k.split(".")[1].isdigit()})
+    if not idxs:
+        raise ValueError(f"decoder checkpoint has no mlp.* tensors; keys: {sorted(state)[:12]}")
+
+    modules: dict[int, nn.Module] = {}
+    for i in idxs:
+        w = state.get(f"mlp.{i}.weight")
+        if w is None:
+            continue
+        if f"mlp.{i}.running_mean" in state:          # BatchNorm1d
+            modules[i] = nn.BatchNorm1d(w.shape[0])
+        elif w.dim() == 2:                             # Linear(in=shape[1], out=shape[0])
+            modules[i] = nn.Linear(w.shape[1], w.shape[0])
+        elif w.dim() == 1:                             # LayerNorm
+            modules[i] = nn.LayerNorm(w.shape[0])
+        else:
+            raise ValueError(f"unexpected tensor rank at mlp.{i}: {tuple(w.shape)}")
+
+    layers = [modules.get(i) or _activation() for i in range(max(idxs) + 1)]
+
     class ExpressionDecoder(nn.Module):
-        def __init__(self, input_dim: int, hidden_dims: list[int], max_exp_arg: float = 88.0):
+        def __init__(self) -> None:
             super().__init__()
             self.max_exp_arg = max_exp_arg
-            self.bn0 = nn.BatchNorm1d(input_dim)
-            layers: list[nn.Module] = []
-            prev = input_dim
-            for h in hidden_dims:
-                layers += [nn.Linear(prev, h), nn.ReLU()]
-                prev = h
-            layers.append(nn.Linear(prev, 1))
             self.mlp = nn.Sequential(*layers)
+            # Same instance as mlp[0] when that is the normalisation layer, so
+            # the duplicated bn0.* keys in the checkpoint land on it.
+            first = layers[0]
+            if isinstance(first, (nn.BatchNorm1d, nn.LayerNorm)):
+                self.bn0 = first
+            elif "bn0.weight" in state:
+                self.bn0 = nn.BatchNorm1d(state["bn0.weight"].shape[0])
 
         def forward(self, features, control_expression):
             import torch
 
-            raw = self.mlp(self.bn0(features)).squeeze(-1)
+            raw = self.mlp(features).squeeze(-1)
             # Keep predicted expression non-negative: a negative delta can at
             # most take the gene down to zero, never below baseline.
             arg = raw.clamp(max=self.max_exp_arg)
-            delta = torch.where(
-                arg >= 0,
-                arg,
-                control_expression * (torch.exp(arg) - 1.0),
-            )
-            return delta
+            return torch.where(arg >= 0, arg, control_expression * (torch.exp(arg) - 1.0))
 
-    return ExpressionDecoder(input_dim, hidden_dims)
+    module = ExpressionDecoder()
+    expected = int(getattr(layers[0], "num_features", 0) or getattr(layers[0], "in_features", 0))
+    log.info("decoder: input_dim=%d layers=%s", expected,
+             [type(m).__name__ for m in layers])
+    return module, expected
 
 
 @dataclass
@@ -194,12 +231,11 @@ class CellGemmaEngine:
         from huggingface_hub import hf_hub_download
         from safetensors.torch import load_file
 
-        cfg = self._hf_json(f"decoders/{name}/config.json")
         mdg = self._hf_json(f"decoders/{name}/mean_delta_global.json")
         weights = load_file(hf_hub_download(self.model_id, f"decoders/{name}/model.safetensors"))
 
-        module = _build_decoder_module(int(cfg["input_dim"]), list(cfg["hidden_dims"]))
-        module.load_state_dict(weights)
+        module, input_dim = _build_decoder_module(weights)
+        module.load_state_dict(weights, strict=True)
         module.eval()
         if torch.cuda.is_available():
             module = module.cuda()
@@ -212,7 +248,7 @@ class CellGemmaEngine:
             genes=genes,
             gene_index={g: i for i, g in enumerate(genes)},
             mean_delta_global=np.asarray(mean_vec, dtype=np.float32),
-            input_dim=int(cfg["input_dim"]),
+            input_dim=input_dim,
         )
         self.decoders[name] = bundle
         return bundle
