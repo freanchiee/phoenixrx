@@ -325,6 +325,53 @@ def test_opentargets_degrades_one_slice_at_a_time():
     print(f"  degraded gracefully: {ot['partial_failures']}")
 
 
+def test_chembl_resolves_the_exact_drug_not_the_top_relevance_hit():
+    """ChEMBL free-text search ranked CHEMBL426123 above thalidomide itself,
+    and Open Targets has no drug record for it, which blanked the safety arm."""
+    import evidence
+
+    class FakeResponse:
+        def __init__(self, payload, status=200):
+            self._payload = payload
+            self.status_code = status
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def get(self, url, params=None):
+            params = params or {}
+            if "molecule.json" in url and "pref_name__iexact" in params:
+                return FakeResponse({"molecules": []})      # exact endpoint misses
+            return FakeResponse({"molecules": [
+                {"molecule_chembl_id": "CHEMBL426123", "pref_name": "SOME ANALOGUE",
+                 "max_phase": None, "molecule_hierarchy": {"parent_chembl_id": "CHEMBL1"}},
+                {"molecule_chembl_id": "CHEMBL468", "pref_name": "THALIDOMIDE",
+                 "max_phase": 4,
+                 "molecule_hierarchy": {"parent_chembl_id": "CHEMBL468"}},
+            ]})
+
+    best = evidence._chembl_best_match(FakeClient(), "thalidomide")
+    assert best[0]["molecule_chembl_id"] == "CHEMBL468", best[0]
+    print(f"  resolved to {best[0]['molecule_chembl_id']}, not the top relevance hit")
+
+
+def test_missing_open_targets_drug_record_is_declared_not_silent():
+    import evidence
+
+    real_graphql, real_chembl = evidence._graphql, evidence._chembl_lookup
+    evidence._graphql = lambda q, v: ({"search": {"hits": []}} if "Target" in q
+                                      else {"drug": None})
+    evidence._chembl_lookup = lambda q: {"chembl_id": "CHEMBL426123"}
+    try:
+        out = evidence.query_opentargets_chembl("thalidomide")
+    finally:
+        evidence._graphql, evidence._chembl_lookup = real_graphql, real_chembl
+
+    assert "CHEMBL426123" in out["open_targets"]["error"]
+    print(f"  declared: {out['open_targets']['error']}")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

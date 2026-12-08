@@ -215,6 +215,7 @@ def main() -> int:
             f"{' ERROR ' + ct['error'] if ct.get('error') else ''}")
         ot = evidence.query_opentargets_chembl("thalidomide")
         say(f"- ChEMBL/Open Targets: {ot['chembl'].get('chembl_id')}, "
+            f"resolved_as={ot['open_targets'].get('resolved_as', 'drug')}, "
             f"stage={ot['open_targets'].get('max_clinical_stage')}, "
             f"withdrawn={ot['open_targets'].get('has_been_withdrawn')}, "
             f"warning_types={ot['open_targets'].get('warning_types')}, "

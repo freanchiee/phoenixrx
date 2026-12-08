@@ -335,6 +335,62 @@ def _ot_part(query: str, ot_id: str, label: str, notes: list[str]) -> dict[str, 
         return {}
 
 
+def _chembl_best_match(c: "httpx.Client", name: str) -> list[dict[str, Any]]:
+    """Resolve a drug name to the right ChEMBL molecule.
+
+    ChEMBL's free-text `search.json` is relevance-ranked over a corpus that
+    includes salts, analogues and research compounds, so taking its first hit
+    returns things like CHEMBL426123 for "thalidomide" -- a molecule Open
+    Targets has no drug record for, which silently blanked the safety arm.
+    Prefer an exact preferred-name match, then an exact synonym, then the
+    most clinically advanced hit.
+    """
+    wanted = name.strip().lower()
+
+    r = c.get(f"{CHEMBL}/molecule.json",
+              params={"pref_name__iexact": name.strip(), "limit": "5"})
+    if r.status_code == 200:
+        exact = r.json().get("molecules", []) or []
+        if exact:
+            return _chembl_prefer_parent(exact)
+
+    r = c.get(f"{CHEMBL}/molecule/search.json", params={"q": name, "limit": "25"})
+    if r.status_code != 200:
+        return []
+    hits = r.json().get("molecules", []) or []
+    if not hits:
+        return []
+
+    by_pref = [m for m in hits if (m.get("pref_name") or "").strip().lower() == wanted]
+    if by_pref:
+        return _chembl_prefer_parent(by_pref)
+
+    def has_synonym(m: dict[str, Any]) -> bool:
+        return any((s.get("molecule_synonym") or "").strip().lower() == wanted
+                   for s in (m.get("molecule_synonyms") or []))
+
+    by_syn = [m for m in hits if has_synonym(m)]
+    if by_syn:
+        return _chembl_prefer_parent(by_syn)
+
+    return _chembl_prefer_parent(hits)
+
+
+def _chembl_prefer_parent(mols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Among equally-named molecules, the parent drug at the highest clinical
+    phase is the one Open Targets indexes; a salt or a child rarely is."""
+    def rank(m: dict[str, Any]) -> tuple[int, float]:
+        hierarchy = m.get("molecule_hierarchy") or {}
+        is_parent = hierarchy.get("parent_chembl_id") in (None, m.get("molecule_chembl_id"))
+        try:
+            phase = float(m.get("max_phase") or 0)
+        except (TypeError, ValueError):
+            phase = 0.0
+        return (1 if is_parent else 0, phase)
+
+    return sorted(mols, key=rank, reverse=True)
+
+
 def _chembl_lookup(name_or_id: str) -> dict[str, Any]:
     """Resolve a compound in ChEMBL and pull mechanism + drug warnings."""
     out: dict[str, Any] = {"chembl_id": None, "pref_name": None, "max_phase": None,
@@ -347,10 +403,7 @@ def _chembl_lookup(name_or_id: str) -> dict[str, Any]:
                 r.raise_for_status()
                 mols = [r.json()]
             else:
-                r = c.get(f"{CHEMBL}/molecule/search.json",
-                          params={"q": name_or_id, "limit": "1"})
-                r.raise_for_status()
-                mols = r.json().get("molecules", []) or []
+                mols = _chembl_best_match(c, name_or_id)
             if not mols:
                 out["note"] = "No ChEMBL molecule matched this query."
                 return out
@@ -435,6 +488,14 @@ def query_opentargets_chembl(compound_or_target: str) -> dict[str, Any]:
             ot_id = hits[0]["id"] if hits else None
         if ot_id:
             core = _ot_part(_OT_DRUG_CORE, ot_id, "core", notes)
+            if not core and not notes:
+                # The query was valid and Open Targets simply has no drug record
+                # for this id -- usually a salt or research compound picked by a
+                # fuzzy name search. Say so rather than quietly returning nothing.
+                notes.append(
+                    f"core: Open Targets has no drug record for {ot_id}; "
+                    "the compound may have resolved to the wrong ChEMBL molecule."
+                )
             if core:
                 moa_part = _ot_part(_OT_DRUG_MOA, ot_id, "mechanisms", notes)
                 ind_part = _ot_part(_OT_DRUG_INDICATIONS, ot_id, "indications", notes)
@@ -513,6 +574,8 @@ def query_opentargets_chembl(compound_or_target: str) -> dict[str, Any]:
             if hits:
                 result["open_targets"] = {
                     "resolved_as": "target",
+                    "note": "No drug record matched, so this resolved as a target.",
+                    "partial_failures": notes or None,
                     "ensembl_id": hits[0]["id"],
                     "name": hits[0]["name"],
                     "url": f"https://platform.opentargets.org/target/{hits[0]['id']}",
