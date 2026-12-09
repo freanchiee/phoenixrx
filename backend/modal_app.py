@@ -93,7 +93,10 @@ def download_weights() -> None:
     volumes={HF_CACHE: weights_volume, RUN_CACHE: runs_volume},
     secrets=secrets,
     timeout=60 * 60,          # a full triage run streams for minutes
-    scaledown_window=300,     # stay warm 5 min after the last request, then sleep
+    # Idle GPU time is still billed, so on a small credit balance keep this
+    # short. Weights come from the volume, so a cold start is seconds, not the
+    # original download. Raise it to 300 right before a live demo.
+    scaledown_window=int(os.environ.get("PHOENIXRX_SCALEDOWN", "90")),
     min_containers=int(os.environ.get("PHOENIXRX_MIN_CONTAINERS", "0")),
 )
 @modal.concurrent(max_inputs=4)
